@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <iterator>
 
 namespace emu88Lib
@@ -57,9 +58,15 @@ namespace emu88Lib
 			return text;
 		}
 
-		// The dial's PA7 pulse: low for 0.5 ms, one detent every 2 ms.
+		// The PRO-E firmware's PAI path re-arms on the PD2 transition between
+		// pulses and divides the resulting edges. Four low/high PA7 pulses, with
+		// that direction preamble before each one, make one stable detent.
 		constexpr uint64_t g_dialLowStates = ProE::EClock / 2000;
-		constexpr uint64_t g_dialStepStates = ProE::EClock / 500;
+		constexpr uint64_t g_dialDirectionStates = ProE::EClock / 500;
+		// Keep a short inter-detent gap; the direction preamble above already
+		// gives the firmware time to re-arm PAI between the pulses.
+		constexpr uint64_t g_dialHighStates = g_dialDirectionStates;
+		constexpr int g_dialPulsesPerDetent = 4;
 
 		// Where each ProEButton sits in the key matrix: row (PA5-PA3), bit.
 		struct MatrixPosition { uint8_t row, bit; };
@@ -208,7 +215,21 @@ namespace emu88Lib
 		m_romBank = 0xff;
 		m_ramBank = 0;
 		selectRomBank(0);
+		// A turn in progress does not carry over into the new boot, whose pulse divider starts afresh.
+		if(m_dialEvent)
+			m_machine.sched().cancel(m_dialEvent);
+		m_dialEvent = 0;
+		m_dialEvents.clear();
+		m_dialPulses = 0;
+		m_dialDirection = 0;
+		m_dialDirectionPhase = 0;
+		m_dialPulseLow = false;
+		m_pa7 = true;
+		m_machine.periph().set_port_input(m6801::Hc11Peripherals::kPortA, portAPins());
 		m_machine.reset();
+		// The stock panel leaves PD2 low between detents. Starting from that
+		// level makes the first queued direction transition observable as well.
+		m_machine.periph().set_port_input(m6801::Hc11Peripherals::kPortD, 0xfb);
 		m_sound.reset();
 	}
 
@@ -292,10 +313,15 @@ namespace emu88Lib
 
 	void ProE::turnDial(const int _detents)
 	{
-		if(!m_valid)
+		if(!m_valid || !_detents)
 			return;
-		m_dialPending += _detents;
-		if(!m_dialEvent && m_dialPending)
+		// Like the SC-8850 gate-array queue, retain every detent in order. A signed
+		// accumulator loses a quick reversal before the firmware has sampled it.
+		constexpr size_t queueLimit = 64;
+		const auto direction = static_cast<int8_t>(_detents > 0 ? 1 : -1);
+		for(int detent = 0; detent < std::abs(_detents) && m_dialEvents.size() < queueLimit; ++detent)
+			m_dialEvents.push_back(direction);
+		if(!m_dialEvent && !m_dialEvents.empty())
 			m_dialEvent = m_machine.sched().schedule(m_machine.now(), &onDial, this);
 	}
 
@@ -306,20 +332,46 @@ namespace emu88Lib
 		auto& p = b->m_machine.periph();
 		if(b->m_dialPulseLow)
 		{
-			// The trailing edge of the pulse, then a pause before the next detent.
+			// The trailing edge of the pulse. Before another pulse, toggle PD2
+			// away and back so the firmware re-arms its PAI interrupt.
 			b->m_dialPulseLow = false;
 			b->m_pa7 = true;
 			p.set_port_input(m6801::Hc11Peripherals::kPortA, b->portAPins());
-			if(b->m_dialPending)
-				b->m_dialEvent = b->m_machine.sched().schedule(_when + g_dialStepStates - g_dialLowStates, &onDial, b);
+			if(b->m_dialPulses)
+			{
+				b->m_dialDirectionPhase = 1;
+				p.set_port_input(m6801::Hc11Peripherals::kPortD, b->m_dialDirection > 0 ? 0xff : 0xfb);
+				b->m_dialEvent = b->m_machine.sched().schedule(_when + g_dialDirectionStates, &onDial, b);
+			}
+			else if(!b->m_dialEvents.empty())
+				b->m_dialEvent = b->m_machine.sched().schedule(_when + g_dialHighStates, &onDial, b);
 			return;
 		}
-		if(!b->m_dialPending)
+		if(!b->m_dialPulses)
+		{
+			if(b->m_dialEvents.empty())
+				return;
+			// The firmware re-arms PAI when it sees PD2 change. Toggle the direction
+			// line away from the final level, let the panel loop sample it, then set
+			// the final level before the PA7 pulse.
+			b->m_dialDirection = b->m_dialEvents.front();
+			b->m_dialEvents.pop_front();
+			b->m_dialPulses = g_dialPulsesPerDetent;
+			b->m_dialDirectionPhase = 1;
+			p.set_port_input(m6801::Hc11Peripherals::kPortD, b->m_dialDirection > 0 ? 0xff : 0xfb);
+			b->m_dialEvent = b->m_machine.sched().schedule(_when + g_dialDirectionStates, &onDial, b);
 			return;
-		// PD2 tells the PAI handler the direction; the falling edge of PA7 counts.
-		const bool up = b->m_dialPending > 0;
-		b->m_dialPending += up ? -1 : 1;
-		p.set_port_input(m6801::Hc11Peripherals::kPortD, up ? 0xff : 0xfb);
+		}
+		if(b->m_dialDirectionPhase == 1)
+		{
+			b->m_dialDirectionPhase = 2;
+			p.set_port_input(m6801::Hc11Peripherals::kPortD, b->m_dialDirection > 0 ? 0xfb : 0xff);
+			b->m_dialEvent = b->m_machine.sched().schedule(_when + g_dialDirectionStates, &onDial, b);
+			return;
+		}
+		b->m_dialDirectionPhase = 0;
+		// The falling edge of PA7 counts.
+		--b->m_dialPulses;
 		b->m_dialPulseLow = true;
 		b->m_pa7 = false;
 		p.set_port_input(m6801::Hc11Peripherals::kPortA, b->portAPins());

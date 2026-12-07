@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <utility>
@@ -98,7 +99,9 @@ namespace emu88Lib
 	//   4000-BFFF  pattern ROM banks 0-7, or the style card
 	//   C000-FFFF  program ROM
 	//
-	// The dial pulses PA7, which the pulse accumulator counts, with its direction on PD2.
+	// The dial pulses PA7, which the pulse accumulator counts, with its direction on PD2. The PAI
+	// handler (E9A3) divides the re-armed edges (its divider at 54-55 is set to 2 at power-on, C0EF)
+	// and decrements while PD2 is high; the emulation sends four low/high pulses per detent.
 	//
 	// The firmware turns INTERNAL MEMORY protection on at every power-on: the code at C07A clears
 	// the system area and loads 2451-2452 from a default word in the style ROM, bit 7 of 2452 being
@@ -257,7 +260,10 @@ namespace emu88Lib
 		std::array<uint8_t, 8> m_leds{};
 		uint64_t m_buttons = 0;
 
-		int m_dialPending = 0;
+		std::deque<int8_t> m_dialEvents;
+		int m_dialPulses = 0;	// pulses left of the detent in progress
+		int8_t m_dialDirection = 0;	// direction of the detent currently being pulsed
+		uint8_t m_dialDirectionPhase = 0;	// 1 = preamble level, 2 = final direction level
 		bool m_dialPulseLow = false;
 		bool m_pa7 = true;
 		emu::Scheduler::EventId m_dialEvent = 0;

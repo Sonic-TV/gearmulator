@@ -150,10 +150,22 @@ macro(removeJuceDependencies targetName)
 endmacro()
 
 macro(createJucePlugin targetName productName isSynth plugin4CC binaryDataProject synthLibProject)
+	set(tusLv2Uri "http://theusualsuspects.lv2/${productName}")
+	if(${ARGC} GREATER 8)
+		set(tusLv2Uri "${ARGV8}")
+	endif()
+
+	# The application icon of the Standalone: an icon.png next to the product's CMakeLists.txt, square, 512x512 or larger.
+	# JUCE builds the .icns and the .ico from it. Without one the Standalone has the system's default icon
+	if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/icon.png)
+		set(tusIconArgs ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/icon.png")
+	else()
+		set(tusIconArgs "")
+	endif()
+
 	juce_add_plugin(${targetName}
 		# VERSION ...                                     # Set this if the plugin version is different to the project version
-		# ICON_BIG ...                                    # ICON_* arguments specify a path to an image file to use as an icon for the Standalone
-		# ICON_SMALL ...
+		${tusIconArgs}
 		COMPANY_NAME "The Usual Suspects"                 # Specify the name of the plugin's author
 		COMPANY_WEBSITE "https://dsp56300.wordpress.com"
 		IS_SYNTH ${isSynth}                               # Is this a synth or an effect?
@@ -172,7 +184,7 @@ macro(createJucePlugin targetName productName isSynth plugin4CC binaryDataProjec
 		                                                  # and completely fails on Linux if we change the suffix to .vst3, so we skip that completely for now
 		                                                  # Writing it loads the plugin just built, a cross build goes without
 		BUNDLE_ID "com.theusualsuspects.${productName}"
-		LV2URI "http://theusualsuspects.lv2/${productName}"
+		LV2URI "${tusLv2Uri}"
 	)
 
 	# The DSPBridge entry point: generated from a device header and class passed as two optional trailing arguments,
@@ -344,7 +356,9 @@ macro(createJucePlugin targetName productName isSynth plugin4CC binaryDataProjec
 		else()
 			set(dest lib/lv2/)
 		endif()
-		install(DIRECTORY ${lv2OutputFolder}/${productName}.lv2 DESTINATION ${dest} COMPONENT ${productName}-LV2 FILES_MATCHING PATTERN ${pattern} PATTERN "*.ttl")
+		# Xcode writes the dSYM into the bundle and its DWARF file carries the plugin's name, which *.so matches.
+		# scripts/deploySymbols.cmake archives the symbols, they do not go into the package
+		install(DIRECTORY ${lv2OutputFolder}/${productName}.lv2 DESTINATION ${dest} COMPONENT ${productName}-LV2 FILES_MATCHING PATTERN ${pattern} PATTERN "*.ttl" PATTERN "*.dSYM" EXCLUDE)
 		if(APPLE)
 			installMacSetupScript(${dest} ${productName}-LV2)
 		endif()
