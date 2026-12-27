@@ -48,6 +48,7 @@ namespace Rml
 namespace juceRmlUi
 {
 	class RmlComponent;
+	class Tooltips;
 }
 
 namespace baseLib
@@ -141,6 +142,9 @@ namespace jucePluginEditorLib
 		virtual void openMenu(Rml::Event& _event);
 		virtual bool openContextMenuForParameter(const Rml::Event& _event);
 
+		// entries of the product in the context menu, after those of PluginEditorState::initContextMenu
+		virtual void initContextMenu(juceRmlUi::Menu&) {}
+
 		bool copyRegionToClipboard(const std::string& _regionId) const;
 		bool copyParametersToClipboard(const std::vector<std::string>& _params, const std::string& _regionId = {}) const;
 		bool setParameters(const std::map<std::string, pluginLib::ParamValue>& _paramValues) const;
@@ -152,6 +156,8 @@ namespace jucePluginEditorLib
 		pluginLib::Parameter* getMidiLearnSelectedParam() const { return m_midiLearnSelectedParam; }
 		void setMidiLearnSelectedParam(pluginLib::Parameter* _param) { m_midiLearnSelectedParam = _param; }
 
+		// Entries of the product's own, above those that copy and replace the current patch
+		virtual void addPatchMenuEntries(juceRmlUi::Menu&) {}
 		juceRmlUi::Menu createExportFileTypeMenu(const std::function<void(pluginLib::FileType)>& _func) const;
 		virtual void createExportFileTypeMenu(juceRmlUi::Menu& _menu, const std::function<void(pluginLib::FileType)>& _func) const;
 
@@ -270,6 +276,7 @@ namespace jucePluginEditorLib
 		std::unique_ptr<rmlPlugin::RmlPlugin> m_rmlPlugin;
 
 		std::unique_ptr<FocusedParameter> m_focusedParameter;
+		std::unique_ptr<juceRmlUi::Tooltips> m_tooltips;
 		std::unique_ptr<MidiPorts> m_midiPorts;
 
 		std::unique_ptr<Settings> m_settings;

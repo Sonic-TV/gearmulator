@@ -42,7 +42,7 @@ namespace pluginManager
 		{
 			switch (_action)
 			{
-			case InstallAction::Upgrade:   return "Upgrade " + _format + " to " + _version;
+			case InstallAction::Upgrade:   return "Update " + _format + " to " + _version;
 			case InstallAction::Downgrade: return "Downgrade " + _format + " to " + _version;
 			case InstallAction::Reinstall: return "Reinstall " + _format + " " + _version;
 			default:                       return "Install " + _format + " " + _version;
@@ -137,8 +137,11 @@ namespace pluginManager
 
 	void PluginEntryController::updateThumbnail()
 	{
-		if (m_thumbnailImg && !m_thumbnailFilename.empty())
-			m_thumbnailImg->SetAttribute("src", m_thumbnailFilename);
+		if (!m_thumbnailImg || m_thumbnailFilename.empty())
+			return;
+
+		m_thumbnailImg->SetAttribute("src", m_thumbnailFilename);
+		m_thumbnailImg->SetClass("none", false);
 	}
 
 	void PluginEntryController::updateRomState()
@@ -154,8 +157,8 @@ namespace pluginManager
 		const auto name = m_product.name.empty() ? m_product.product : m_product.name;
 		const auto folder = juce::File(juce::String(PlatformUtils::romFolder(m_product.product))).getFullPathName().toStdString();
 
-		box->SetClass("rom-valid", state == RomState::Valid);
 		box->SetClass("rom-missing", state == RomState::Missing || state == RomState::Rejected);
+		box->SetClass("rom-unreadable", state == RomState::Unreadable);
 
 		std::string title;
 
@@ -165,6 +168,9 @@ namespace pluginManager
 		case RomState::Rejected:  title = name + " found no ROM it can use when it last started. Put one into " + folder; break;
 		case RomState::Missing:   title = "No ROM yet. Put one into " + folder; break;
 		case RomState::Unchecked: title = "Not known yet whether the ROM works: " + name + " tells when it starts, and has not since the ROM was put there or since it was updated to a build that tells"; break;
+		case RomState::Unreadable: title = "Whether there is a ROM is not known: the system does not let the Plugin Manager look into " +
+			juce::File(juce::String(PlatformUtils::dataFolder(m_product.product))).getFullPathName().toStdString() +
+			". On macOS, allow it under System Settings > Privacy & Security > Files and Folders"; break;
 		case RomState::NotInstalled: break;
 		}
 
@@ -361,6 +367,7 @@ namespace pluginManager
 			row.installedLabel = column->QuerySelector(".format-installed");
 			row.versionLabel = column->QuerySelector(".version-select");
 			row.actionButton = column->QuerySelector(".format-action");
+			row.launchButton = column->QuerySelector(".format-launch");
 
 			refreshInstalledState(row);
 			updateRow(row);
@@ -370,6 +377,7 @@ namespace pluginManager
 			claimClick(row.versionLabel, [this, rowIndex](Rml::Event& _event) { openVersionMenu(rowIndex, _event); });
 			claimClick(row.actionButton, [this, rowIndex](Rml::Event&) { onFormatAction(rowIndex); });
 			claimClick(column->QuerySelector(".format-remove"), [this, rowIndex](Rml::Event&) { onFormatRemove(rowIndex); });
+			claimClick(row.launchButton, [this](Rml::Event&) { onFormatLaunch(); });
 
 			claimClick(row.label, [this, rowIndex](Rml::Event&)
 			{
@@ -426,7 +434,7 @@ namespace pluginManager
 			const auto& row = m_formats[i];
 
 			// What is installed is wanted, ticked or not: with nothing ticked until somebody ticks it
-			// (EMU-248), going by the ticks would have left "Upgrade all" with nothing to do. Installing
+			// (EMU-248), going by the ticks would have left "Update all" with nothing to do. Installing
 			// and removing still go by them.
 			if (!row.selected && _what != Bulk::Upgrade)
 				continue;
@@ -646,6 +654,16 @@ namespace pluginManager
 		if (_row.column)
 			_row.column->SetClass("is-installed", installed);
 
+		// The standalone app of what the column is about, started from here (BUG-10605).
+		if (_row.column && _row.launchButton)
+		{
+			_row.column->SetClass("can-launch", installed
+				&& PlatformUtils::formatFromString(_row.format) == PluginFormat::Standalone
+				&& !m_pluginManager.getStartableProgram(product).empty());
+
+			_row.launchButton->SetAttribute("title", "Launch " + product);
+		}
+
 		if (_row.installedLabel)
 		{
 			// An installed build that cannot say which version it is says so, rather than being left
@@ -743,7 +761,7 @@ namespace pluginManager
 	{
 		const auto formats = _what == Bulk::Remove ? std::vector<size_t>() : formatsFor(_what);
 
-		if (formats.empty() || m_installer.isRunning())
+		if (formats.empty() || m_installing)
 		{
 			if (_onDone)
 				_onDone();
@@ -826,7 +844,7 @@ namespace pluginManager
 
 	void PluginEntryController::startInstalls(const std::vector<size_t>& _formats, const bool _skipUpToDate)
 	{
-		if (m_installer.isRunning() || _formats.empty())
+		if (m_installing || _formats.empty())
 			return;
 
 		// Worth doing at all. A column goes by what its button offers - see fetchesPart - and the
@@ -860,9 +878,15 @@ namespace pluginManager
 		}
 
 		if (jobs.empty())
+		{
+			// A run over several rows is waiting for this one even when there was nothing to do in it.
+			finishElevated();
+			finishQueue();
 			return;
+		}
 
 		m_pending = std::move(jobs);
+		m_installing = true;
 
 		// One per run, so everything this walk unpacks asks for its rights together. Unless a run over
 		// several rows already handed one in, which is collecting for all of them.
@@ -925,6 +949,14 @@ namespace pluginManager
 			juce::String(message));
 	}
 
+	void PluginEntryController::onFormatLaunch()
+	{
+		// What the column is about, as in updateRow. Only the Standalone column has the button.
+		const auto& product = wantsInstr() ? m_product.product : m_fxProduct;
+
+		setStatus(m_pluginManager.startProgram(product) ? product + " started" : "Could not start " + product);
+	}
+
 	// Whoever started this queue from above the list is waiting for it, and gets its answer whether
 	// the walk ran out of formats or stopped on a failure.
 	void PluginEntryController::finishQueue()
@@ -950,9 +982,16 @@ namespace pluginManager
 
 	void PluginEntryController::finishElevated()
 	{
-		// Not this row's to ask for: the run it belongs to does it once, when every row is through.
+		// Not this row's to ask for: the run it belongs to does it once, when every row is through. What
+		// this one installs next on its own is not part of that run any more, and added to it would
+		// never be copied. The last download is over too, and its line would otherwise stay there.
 		if (!m_ownsElevated)
+		{
+			m_elevated.reset();
+			m_ownsElevated = true;
+			setStatus({});
 			return;
+		}
 
 		if (!m_elevated || m_elevated->empty())
 		{
@@ -976,6 +1015,8 @@ namespace pluginManager
 		if (m_pending.empty())
 		{
 			finishElevated();
+
+			m_installing = false;
 
 			showProgress(false);
 			updateAllColumn();
@@ -1028,8 +1069,11 @@ namespace pluginManager
 					// installable, and leaving them promised would lose them without a word.
 					finishElevated();
 
+					m_installing = false;
+
 					setStatus("Failed: " + _message);
 					showProgress(false);
+					updateAllColumn();
 					finishQueue();
 					return;
 				}

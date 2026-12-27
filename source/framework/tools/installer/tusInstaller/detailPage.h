@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,7 +36,12 @@ namespace pluginManager
 		           juceRmlUi::RmlComponent& _rmlComponent);
 		~DetailPage();
 
-		void show(const Product& _product, PluginManager& _pluginManager);
+		// _fx and _instr are what the row of the product in the list has ticked: the two chips here are
+		// the same choice as the two there, so the page opens with them and reports every click back
+		// (BUG-10635).
+		void show(const Product& _product, PluginManager& _pluginManager, bool _fx, bool _instr);
+
+		void setOnPartsChanged(std::function<void(bool _fx, bool _instr)> _callback) { m_onPartsChanged = std::move(_callback); }
 
 		Rml::Element* getBackButton() const { return m_back; }
 		Rml::Element* getPage() const { return m_page; }
@@ -66,6 +72,10 @@ namespace pluginManager
 			Rml::Element* state = nullptr;
 			Rml::Element* fxState = nullptr;
 			Rml::Element* installButton = nullptr;
+			Rml::Element* launchButton = nullptr;
+
+			// What the Launch button of a Standalone row starts, empty when it has nothing to start.
+			std::string launchProduct;
 		};
 
 		// One thing to install: which of the rows, and whether it is the effect build of that format
@@ -112,6 +122,7 @@ namespace pluginManager
 
 		void onInstall(size_t _index);
 		void onRemove(size_t _index);
+		void onLaunch(size_t _index);
 		void onRemoveAll();
 
 		// The product's own folder: what is in it, and the zips taken of it. Separate from the
@@ -120,6 +131,7 @@ namespace pluginManager
 		void onBackup();
 		void onRestore(const std::string& _file);
 		void onRevealBackup(const std::string& _file) const;
+		void onOpenDataFolder() const;
 		void onDeleteBackup(const std::string& _file);
 		void onBrowse(size_t _index);
 		void setPath(FormatRow& _row, const std::string& _path);
@@ -134,6 +146,7 @@ namespace pluginManager
 		Rml::Element* m_back = nullptr;
 		Rml::Element* m_name = nullptr;
 		Rml::Element* m_description = nullptr;
+		Rml::Element* m_about = nullptr;
 		Rml::Element* m_meta = nullptr;
 		Rml::Element* m_status = nullptr;
 		Rml::Element* m_thumbnail = nullptr;
@@ -143,6 +156,7 @@ namespace pluginManager
 		Rml::Element* m_data = nullptr;
 		Rml::Element* m_dataSize = nullptr;
 		Rml::Element* m_backupButton = nullptr;
+		Rml::Element* m_openDataButton = nullptr;
 		Rml::Element* m_dataNote = nullptr;
 		Rml::Element* m_backupList = nullptr;
 
@@ -165,6 +179,7 @@ namespace pluginManager
 		Rml::Element* m_partToggles = nullptr;
 		Rml::Element* m_fxToggle = nullptr;
 		Rml::Element* m_instrToggle = nullptr;
+		std::function<void(bool, bool)> m_onPartsChanged;
 
 		// What is still to be installed after the current download finishes.
 		std::vector<Job> m_pending;

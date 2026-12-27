@@ -10,6 +10,8 @@
 #include "rmlRendererProxy.h"
 #include "baseLib/event.h"
 
+#include "RmlUi/Core/ID.h"
+
 #include "juce_gui_basics/juce_gui_basics.h"
 
 #include "juce_opengl/juce_opengl.h"
@@ -25,6 +27,10 @@ namespace Rml
 
 namespace juceRmlUi
 {
+	// RCSS media theme that is toggled automatically from the renderer capabilities, see RmlComponent.
+	// It is not a user selectable theme, UI that lets the user pick a theme has to skip it.
+	static constexpr char g_advancedRendererTheme[] = "advancedrenderer";
+
 	struct RmlInterfaces;
 	class Renderer;
 	class JuceRmlUi;
@@ -130,6 +136,7 @@ namespace juceRmlUi
 		bool shouldDropFilesWhenDraggedExternally(const SourceDetails& _sourceDetails, juce::StringArray& _files, bool& _canMoveFiles) override;
 		void dragOperationEnded(const SourceDetails& _sourceDetails) override;
 		void releaseLostMouseButtons(const juce::MouseEvent& _event);
+		void dispatchToDocumentsIfNotHovered(Rml::EventId _id, const juce::MouseEvent& _event);
 
 		// Files dropped on this component that no element in the document wanted. The component
 		// is interested in every file drag, so there is nothing above it that JUCE would ask next.

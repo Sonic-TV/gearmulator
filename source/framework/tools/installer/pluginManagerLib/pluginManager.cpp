@@ -6,6 +6,7 @@
 #include "httpClient.h"
 #include "log.h"
 #include "offlineFolder.h"
+#include "parallel.h"
 #include "pluginInstaller.h"
 #include "selfUpdate.h"
 #include "zipExtractor.h"
@@ -293,39 +294,67 @@ namespace pluginManager
 
 		_error.clear();
 
-		// Products first: the protected channels are listed per product, so which folders there are to
-		// ask for is only known once the lists are in.
+		// The two product lists and the public builds do not depend on one another, so they are asked
+		// for at once: every request here spends nearly all of its time waiting for the server, and one
+		// after the other they were most of the time it took the list to show (see parallelFor). They
+		// go into the catalog in the order they always did, and the first failure is still the one told.
 		std::vector<Product> products;
-		std::string error;		// cleared by every call that fails, so it never carries over
-
-		if (CatalogSource::fetchPublicProducts(products, error))
-			_catalog.setProducts(std::move(products));
-		else
-			fail(error);
-
-		const auto team = _credentials.get(Channel::Internal, {});
+		std::vector<Product> internalProducts;
+		std::vector<Asset> publicAssets;
+		std::string productsError, internalError, assetsError;
+		bool productsOk = false, internalOk = false, assetsOk = false;
 
 		// The products that only exist internally are listed behind the team login, so they are only
 		// asked for once there is one.
+		const auto team = _credentials.get(Channel::Internal, {});
+
+		parallelFor(3, [&](const size_t _i)
+		{
+			if (_i == 0)
+				productsOk = CatalogSource::fetchPublicProducts(products, productsError);
+			else if (_i == 1 && team.valid())
+				internalOk = CatalogSource::fetchInternalProducts(team, internalProducts, internalError);
+			else if (_i == 2)
+				assetsOk = CatalogSource::fetchPublic(publicAssets, assetsError);
+		});
+
+		if (productsOk)
+			_catalog.setProducts(products);
+		else
+			fail(productsError);
+
 		if (team.valid())
 		{
-			std::vector<Product> internalProducts;
-
-			if (CatalogSource::fetchInternalProducts(team, internalProducts, error))
+			if (internalOk)
 				_catalog.addProducts(internalProducts);
 			else
-				fail("Team login: " + error);
+				fail("Team login: " + internalError);
 		}
 
-		std::vector<Asset> assets;
-
-		if (CatalogSource::fetchPublic(assets, error))
-			_catalog.addAssets(assets);
+		if (assetsOk)
+			_catalog.addAssets(publicAssets);
 		else
-			fail(error);
+			fail(assetsError);
 
-		// A protected channel is only contacted with a login for it: the team login opens every
-		// product's internal folder, a donator login only the folder of its own product.
+		// The protected channels are listed per product, so which folders there are to ask for is only
+		// known once the lists are in. A protected channel is only contacted with a login for it: the
+		// team login opens every product's internal folder, a donator login only the folder of its own
+		// product. Asked for all at once as well, and put into the catalog in this order afterwards.
+		struct ChannelFetch
+		{
+			std::string slug;
+			Channel channel = Channel::Public;
+			Credentials credentials;
+			bool known = true;		// in a product list, rather than only known by its donator login
+
+			bool ok = false;
+			std::vector<Asset> assets;
+			bool hasProductFile = false;
+			bool described = false;
+			Product product;
+		};
+
+		std::vector<ChannelFetch> fetches;
 		std::vector<std::string> knownSlugs;
 
 		for (const auto& product : _catalog.getProducts())
@@ -337,25 +366,10 @@ namespace pluginManager
 
 			for (const auto channel : {Channel::Internal, Channel::Donators})
 			{
-				const auto credentials = _credentials.get(channel, product.slug);
+				auto credentials = _credentials.get(channel, product.slug);
 
-				if (!credentials.valid())
-					continue;
-
-				std::vector<Asset> channelAssets;
-				bool hasProductFile = false;
-
-				// A product without a folder in this channel is not worth a message.
-				if (!CatalogSource::fetchChannel(product.slug, channel, credentials, channelAssets, error,
-					&hasProductFile))
-					continue;
-
-				_catalog.addAssets(channelAssets);
-
-				Product described;
-
-				if (hasProductFile && CatalogSource::fetchChannelProduct(product.slug, channel, credentials, described))
-					_catalog.setChannelFiles(product.slug, channel, std::move(described.files));
+				if (credentials.valid())
+					fetches.push_back({product.slug, channel, std::move(credentials)});
 			}
 		}
 
@@ -364,18 +378,41 @@ namespace pluginManager
 		// it in the catalog from a donator login alone.
 		for (const auto& slug : _credentials.getSlugs(Channel::Donators))
 		{
-			if (std::find(knownSlugs.begin(), knownSlugs.end(), slug) != knownSlugs.end())
+			if (std::find(knownSlugs.begin(), knownSlugs.end(), slug) == knownSlugs.end())
+				fetches.push_back({slug, Channel::Donators, _credentials.get(Channel::Donators, slug), false});
+		}
+
+		parallelFor(fetches.size(), [&](const size_t _i)
+		{
+			auto& fetch = fetches[_i];
+			std::string channelError;	// a product without a folder in this channel is not worth a message
+
+			fetch.ok = CatalogSource::fetchChannel(fetch.slug, fetch.channel, fetch.credentials, fetch.assets,
+				channelError, &fetch.hasProductFile);
+
+			if (!fetch.ok || (!fetch.known && fetch.assets.empty()))
+				return;
+
+			if (fetch.hasProductFile)
+				fetch.described = CatalogSource::fetchChannelProduct(fetch.slug, fetch.channel, fetch.credentials, fetch.product);
+		});
+
+		for (auto& fetch : fetches)
+		{
+			if (!fetch.ok)
 				continue;
 
-			std::vector<Asset> assets;
-			bool hasProductFile = false;
-
-			const auto login = _credentials.get(Channel::Donators, slug);
-
-			if (!CatalogSource::fetchChannel(slug, Channel::Donators, login, assets, error, &hasProductFile))
+			if (fetch.known)
 			{
+				_catalog.addAssets(fetch.assets);
+
+				if (fetch.described)
+					_catalog.setChannelFiles(fetch.slug, fetch.channel, std::move(fetch.product.files));
+
 				continue;
 			}
+
+			const auto& assets = fetch.assets;
 
 			if (assets.empty())
 				continue;
@@ -394,18 +431,19 @@ namespace pluginManager
 
 			Product product;
 			product.name = name;
-			product.description = "Downloaded with the donator login for " + slug;
+			product.description = "Downloaded with the donator login for " + fetch.slug;
 
 			// The folder may say what it holds, which beats the above: a name somebody chose, what the
-			// hardware is, a picture, what sort of product it is and the hardware's maker, name and year.
+			// hardware is, a picture, what sort of product it is and the hardware's maker, name, year
+			// and history.
 			// Only those are taken from it - the slug is the folder that was opened and the product is
 			// read off the builds that are in it, so a mistake in that file cannot leave a row that
 			// matches none of them.
-			Product described;
-
-			if (hasProductFile && CatalogSource::fetchChannelProduct(slug, Channel::Donators, login, described))
+			if (fetch.described)
 			{
-				_catalog.setChannelFiles(slug, Channel::Donators, described.files);
+				const auto& described = fetch.product;
+
+				_catalog.setChannelFiles(fetch.slug, Channel::Donators, described.files);
 
 				if (!described.name.empty())
 					product.name = described.name;
@@ -418,9 +456,10 @@ namespace pluginManager
 				product.manufacturer = described.manufacturer;
 				product.originalName = described.originalName;
 				product.year = described.year;
+				product.about = described.about;
 			}
 
-			product.slug = slug;
+			product.slug = fetch.slug;
 			product.product = name;
 
 			_catalog.addProducts({product});
@@ -429,13 +468,14 @@ namespace pluginManager
 		return _error.empty();
 	}
 
-	PluginManager::ChangelogRequest PluginManager::changelogRequestFor(const std::string& _product) const
+	PluginManager::DocRequest PluginManager::docRequestFor(const std::string& _product) const
 	{
-		ChangelogRequest request;
+		DocRequest request;
 
 		const auto* product = m_catalog.findOwningProduct(_product);
 
 		request.name = product ? product->name : _product;
+		request.product = product ? product->product : _product;
 		request.slug = product ? product->slug : std::string();
 
 		// The logins a refresh would send, so a team login that is turned off is not sent here either.
@@ -454,7 +494,7 @@ namespace pluginManager
 		return request;
 	}
 
-	bool PluginManager::fetchChangelog(const ChangelogRequest& _request, changelogLib::Changelog& _changelog, std::string& _error)
+	bool PluginManager::fetchChangelog(const DocRequest& _request, changelogLib::Changelog& _changelog, std::string& _error)
 	{
 		const auto parsed = [&](const std::string& _text)
 		{
@@ -494,7 +534,7 @@ namespace pluginManager
 
 				std::string folderText, error;
 
-				if (!CatalogSource::fetchChangelog(_request.slug, channel, login, folderText, error))
+				if (!CatalogSource::fetchChannelFile(_request.slug, channel, login, "changelog.txt", folderText, error))
 					continue;
 
 				const auto version = newestVersion(folderText);
@@ -533,7 +573,7 @@ namespace pluginManager
 
 	bool PluginManager::fetchChangelog(const std::string& _product, changelogLib::Changelog& _changelog, std::string& _error) const
 	{
-		return fetchChangelog(changelogRequestFor(_product), _changelog, _error);
+		return fetchChangelog(docRequestFor(_product), _changelog, _error);
 	}
 
 	void PluginManager::fetchChangelogAsync(const std::string& _product, ChangelogCallback _callback) const
@@ -541,7 +581,7 @@ namespace pluginManager
 		auto callback = std::make_shared<ChangelogCallback>(std::move(_callback));
 		auto alive = m_alive;
 
-		juce::Thread::launch([alive, callback, request = changelogRequestFor(_product)]
+		juce::Thread::launch([alive, callback, request = docRequestFor(_product)]
 		{
 			changelogLib::Changelog changelog;
 			std::string error;
@@ -552,6 +592,64 @@ namespace pluginManager
 			{
 				if (*alive && *callback)
 					(*callback)(success, changelog, error);
+			});
+		});
+	}
+
+	bool PluginManager::fetchReadme(const DocRequest& _request, std::string& _markdown, std::string& _error)
+	{
+		// The deploy puts it next to the builds, like the changelog. It has no version to compare, so
+		// the internal folder, which has the newest builds, goes first.
+		if (!_request.slug.empty())
+		{
+			for (const auto& [channel, login] : {std::make_pair(Channel::Internal, _request.internal),
+			                                     std::make_pair(Channel::Donators, _request.donators)})
+			{
+				std::string error;
+
+				if (login.valid() && CatalogSource::fetchChannelFile(_request.slug, channel, login, "README.md", _markdown, error))
+					return true;
+			}
+		}
+
+		const auto none = "There is no README for " + _request.name + " yet.";
+
+		if (!_request.published)
+		{
+			_error = none;
+			return false;
+		}
+
+		const auto url = urls().publicReadmes + juce::URL::addEscapeChars(juce::String(_request.product), false).toStdString() + ".md";
+
+		if (HttpClient::fetchString(url, _markdown, _error))
+			return true;
+
+		_error = HttpClient::isNotFound(_error) ? none : "Could not read the README of " + _request.name + ": " + _error;
+		return false;
+	}
+
+	bool PluginManager::fetchReadme(const std::string& _product, std::string& _markdown, std::string& _error) const
+	{
+		return fetchReadme(docRequestFor(_product), _markdown, _error);
+	}
+
+	void PluginManager::fetchReadmeAsync(const std::string& _product, ReadmeCallback _callback) const
+	{
+		auto callback = std::make_shared<ReadmeCallback>(std::move(_callback));
+		auto alive = m_alive;
+
+		juce::Thread::launch([alive, callback, request = docRequestFor(_product)]
+		{
+			std::string markdown;
+			std::string error;
+
+			const auto success = fetchReadme(request, markdown, error);
+
+			juce::MessageManager::callAsync([alive, callback, success, markdown = std::move(markdown), error]
+			{
+				if (*alive && *callback)
+					(*callback)(success, markdown, error);
 			});
 		});
 	}
@@ -1258,6 +1356,26 @@ namespace pluginManager
 		return m_installedPlugins.getVersion(_product, format, dir);
 	}
 
+	std::string PluginManager::getStartableProgram(const std::string& _product) const
+	{
+		const auto dir = locateInstalled(_product, PluginFormat::Standalone);
+
+		if (dir.empty())
+			return {};
+
+		// The .exe, the .app or the binary named after the product, see PlatformUtils::pluginFileName.
+		const auto path = PlatformUtils::installedFilePath(_product, PluginFormat::Standalone, dir);
+
+		return juce::File(juce::String(path)).exists() ? path : std::string();
+	}
+
+	bool PluginManager::startProgram(const std::string& _product) const
+	{
+		const auto path = getStartableProgram(_product);
+
+		return !path.empty() && juce::File(juce::String(path)).startAsProcess();
+	}
+
 	std::optional<Asset> PluginManager::evaluateSelfUpdate(const Catalog& _catalog) const
 	{
 		// A bigger number is an update whatever the dates say.
@@ -1450,8 +1568,16 @@ namespace pluginManager
 		if (plugins.empty())
 			return RomState::NotInstalled;
 
+		// Refused rather than empty: macOS keeps Documents from a program it was not told to trust, and
+		// then every ROM would read as missing. Asked of the product's folder, else of the one above it.
+		const auto dataFolder = juce::File(juce::String(PlatformUtils::dataFolder(_product)));
+		const auto probe = dataFolder.isDirectory() ? dataFolder : dataFolder.getParentDirectory();
+
+		if (PlatformUtils::isListingDenied(probe.getFullPathName().toStdString()))
+			return RomState::Unreadable;
+
 		// What the plugin said beats anything seen from here: it knows every place it looks.
-		const auto status = juce::File(juce::String(PlatformUtils::dataFolder(_product))).getChildFile("config/romStatus.json");
+		const auto status = dataFolder.getChildFile("config/romStatus.json");
 
 		if (status.existsAsFile() && juce::JSON::parse(status).getProperty("valid", false))
 			return RomState::Valid;
@@ -1516,8 +1642,9 @@ namespace pluginManager
 			return true;
 
 		std::vector<bool> done;
+		std::vector<std::string> errors;
 
-		const auto all = ElevatedTask::copyIntoMany(_batch.getJobs(), done, _error);
+		const auto all = ElevatedTask::copyIntoMany(_batch.getJobs(), done, errors, _error);
 
 		// Per copy, not all or nothing: a plugin a host had open stops that one landing and none of
 		// the others, and the five that did land are installed whatever happened to the sixth.
@@ -1530,7 +1657,7 @@ namespace pluginManager
 			// The line the install itself could not write, having only unpacked: this is where the
 			// files were copied into place, or a declined prompt kept them out.
 			Log::write("Install " + asset.product + " " + asset.format + " " + asset.version + " -> " +
-				_batch.getJobs()[i].targetDir + (done[i] ? ": ok" : ": " + _error));
+				_batch.getJobs()[i].targetDir + (done[i] ? ": ok" : ": " + errors[i]));
 
 			if (done[i])
 				recordInstall(asset, records[i].files);
@@ -1593,7 +1720,7 @@ namespace pluginManager
 		if (!OfflineFolder::read(_dir, assets, products, _error))
 			return false;
 
-		_catalog.setProducts(std::move(products));
+		_catalog.setProducts(products);
 		_catalog.addAssets(assets);
 
 		Log::write("Offline folder " + _dir + ": " + std::to_string(assets.size()) + " builds");

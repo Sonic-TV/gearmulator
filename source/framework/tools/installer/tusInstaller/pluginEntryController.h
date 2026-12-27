@@ -95,6 +95,10 @@ namespace pluginManager
 		// products one prompt instead of six.
 		void startBulk(Bulk _what, std::function<void()> _onDone, PluginInstaller::Pending _shared = {});
 
+		// From the start of a run until its last answer, a cancelled one included. The row must not go
+		// away before that: it is what the build being downloaded is reported to.
+		bool isInstalling() const { return m_installing; }
+
 		// What is on disk for every format of this row, read again and shown. For the end of a run
 		// whose copies were made somewhere else.
 		void refreshAll();
@@ -121,6 +125,7 @@ namespace pluginManager
 			Rml::Element* installedLabel = nullptr;
 			Rml::Element* versionLabel = nullptr;
 			Rml::Element* actionButton = nullptr;
+			Rml::Element* launchButton = nullptr;
 			std::vector<std::string> versionList;
 			size_t versionIndex = 0;
 
@@ -186,6 +191,7 @@ namespace pluginManager
 		// One format on its own, which is what the button in its column does.
 		void onFormatAction(size_t _index);
 		void onFormatRemove(size_t _index);
+		void onFormatLaunch();
 
 		// Installs these formats one after the other, which is the same walk whether one button
 		// started it or the All column did. _skipUpToDate is what tells the two apart: a button
@@ -222,6 +228,7 @@ namespace pluginManager
 		// made in one go at the end. Four formats into a system folder is one prompt rather than four.
 		PluginInstaller::Pending m_elevated;
 		bool m_ownsElevated = true;				// false while a run over several rows is collecting them
+		bool m_installing = false;
 		std::vector<FormatRow> m_formats;
 
 		// The confirmation before removing a whole row is answered after this row may have been
